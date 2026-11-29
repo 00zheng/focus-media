@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [1.3.1] – 2026-11-29
+
+### Changed
+- Started `MutationObserver`, Reel permalink scroll-lock, and `readystatechange` CSS verification immediately at `document-start` instead of deferring until `DOMContentLoaded`.
+- Processed homepage feed filtering (`evaluateArticle`, `hideSuggestedAccountPanelsInRoot`, `hideStoriesModeFeedInRoot`) synchronously inside the `MutationObserver` microtask (before paint) with deduplication, eliminating the 1-frame `requestAnimationFrame` hide delay and removing the duplicate `querySelector`/`querySelectorAll` pass.
+- Hoisted `header` and `img, video` queries in `evaluateArticle()` with early-stop past `media` in document order and `igBlockerChecked` marking on hydrated articles, avoiding re-scanning captions and comments on follow-up mutations while still catching skeleton `<article>` hydration.
+- Moved Explore page `:has()`/`:not(:has(input))` CSS rules out of `#ig-blocker-base-css` into a route-scoped `#ig-blocker-explore-css` `<style>` element attached only on `/explore/`.
+- Added `cachedNav` reuse and strict `observedNavRoot` gating in `MutationObserver` so non-nav DOM mutations (modals, dialogs, `<head>`, feed updates) no longer trigger full-document `detectInstagramNav()` scans or `getBoundingClientRect()`/`getComputedStyle()` layout reads, while preserving the `Stories` navigation tab across sidebar toggles and viewport breakpoints.
+- Cached Story tray signals per `<main>` in Stories-only mode, guarded `hideStoriesTooltip()` on scroll with `storiesTooltipVisible`, filtered `themeObserver` style mutations, cached the last Reel scroll-lock target verdict, and replaced per-keydown key arrays with a `Set`.
+
 ## [1.3.0] – 2026-11-29
 
 ### Changed

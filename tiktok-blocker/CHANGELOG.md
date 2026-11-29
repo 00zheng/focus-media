@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [1.1.1] – 2026-11-29
+
+### Changed
+- Skipped running `MutationObserver` on allowed pages (such as `/following`, profiles, and DMs) in browsers supporting CSS `:has()`, disconnecting it dynamically when leaving `/explore`, `/live`, `/shop`, or `/mall` so normal scrolling has zero observer overhead.
+- Started blocked-page `MutationObserver`, scroll-lock (`data-tt-blocker-scroll-lock="1"` + event listeners), and `readystatechange` CSS checks at `document-start` instead of waiting for `DOMContentLoaded`, preventing related-video sidebar flicker on video permalinks.
+- Processed blocked-page media muting/pausing and legacy `!SUPPORTS_HAS` sponsored card filtering synchronously inside `MutationObserver` (before paint) with zero `requestAnimationFrame` delay, and fixed `pauseAndMuteMediaInRoot()` to mute/pause directly added `<video>`/`<audio>` elements.
+- Consolidated 6 sequential `target.closest(...)` calls in `isPlayerContainer()` into a single selector call and replaced per-keypress key array allocation with a `Set`.
+
 ## [1.1.0] – 2026-11-29
 
 ### Fixed

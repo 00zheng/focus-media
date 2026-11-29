@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Instagram – Following-Only Feed Blocker
 // @namespace    https://github.com/local/instagram-blocker
-// @version      1.3.0
+// @version      1.3.1
 // @description  Removes algorithmically recommended content from Instagram while preserving social functionality. Redirects homepage to the Following feed, provides a native-style Stories tab in the navigation bar for a dedicated Stories-only view, and hides Reels discovery, Explore recommendations, suggested accounts, and sponsored posts.
 // @author       local
 // @license      MIT
@@ -91,16 +91,24 @@
     storiesMode: false,
   };
 
+  const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown']);
+
   let baseStyleElement = null;
+  let exploreStyleElement = null;
   let storiesToggleButton = null;
   let storiesNavItem = null;
   let storiesTooltipEl = null;
+  let storiesTooltipVisible = false;
   let detectedHomeLink = null;
+  let cachedNav = null;
   let navResizeObserver = null;
   let observedNavRoot = null;
   let navSyncRafScheduled = false;
   let scrollLockHandlers = { wheel: null, touchmove: null, keydown: null };
-  let rafFlushScheduled = false;
+  let lastReelTarget = null;
+  let lastReelTargetBlocked = false;
+  let cachedMainEl = null;
+  let cachedStorySignals = [];
   const pendingAddedRoots = new Set();
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -239,19 +247,6 @@
           display: none !important;
         }
         html[data-ig-blocker-suggested-people="1"] main {
-          display: none !important;
-        }
-      ` : ''}
-
-      /* ── Explore page – hide recommendation post/reel grid, preserve search & results ── */
-      ${CONFIG.blockExploreRecommendations ? `
-        html[data-ig-blocker-explore="1"] main a[href^="/p/"],
-        html[data-ig-blocker-explore="1"] main a[href^="/reel/"],
-        html[data-ig-blocker-explore="1"] main a[href^="/reels/"],
-        html[data-ig-blocker-explore="1"] main div:has(> a[href^="/p/"]):not(:has(input)),
-        html[data-ig-blocker-explore="1"] main div:has(> a[href^="/reel/"]):not(:has(input)),
-        html[data-ig-blocker-explore="1"] main div:has(> div > a[href^="/p/"]):not(:has(input)),
-        html[data-ig-blocker-explore="1"] main div:has(> div > a[href^="/reel/"]):not(:has(input)) {
           display: none !important;
         }
       ` : ''}
@@ -399,6 +394,44 @@
     `;
   }
 
+  function buildExploreCSS() {
+    if (!CONFIG.blockExploreRecommendations) return '';
+    return /* css */`
+      /* ── Explore page – hide recommendation post/reel grid, preserve search & results ── */
+      html[data-ig-blocker-explore="1"] main a[href^="/p/"],
+      html[data-ig-blocker-explore="1"] main a[href^="/reel/"],
+      html[data-ig-blocker-explore="1"] main a[href^="/reels/"],
+      html[data-ig-blocker-explore="1"] main div:has(> a[href^="/p/"]):not(:has(input)),
+      html[data-ig-blocker-explore="1"] main div:has(> a[href^="/reel/"]):not(:has(input)),
+      html[data-ig-blocker-explore="1"] main div:has(> div > a[href^="/p/"]):not(:has(input)),
+      html[data-ig-blocker-explore="1"] main div:has(> div > a[href^="/reel/"]):not(:has(input)) {
+        display: none !important;
+      }
+    `;
+  }
+
+  function ensureExploreCSS(active) {
+    if (!active) {
+      if (exploreStyleElement && exploreStyleElement.isConnected) {
+        exploreStyleElement.remove();
+      }
+      return;
+    }
+    if (!CONFIG.blockExploreRecommendations) return;
+    if (exploreStyleElement && exploreStyleElement.isConnected) return;
+
+    if (!exploreStyleElement) {
+      exploreStyleElement = document.createElement('style');
+      exploreStyleElement.id = 'ig-blocker-explore-css';
+      exploreStyleElement.textContent = buildExploreCSS();
+    }
+
+    const target = document.head || document.documentElement;
+    if (target) {
+      target.appendChild(exploreStyleElement);
+    }
+  }
+
   function ensureBaseCSS() {
     if (baseStyleElement && baseStyleElement.isConnected) return;
 
@@ -492,12 +525,19 @@
 
   function isInsideReelPlayerStage(target) {
     if (!target || typeof target.closest !== 'function') return false;
-    if (isInsideCommentOrInput(target)) return false;
+    if (target === lastReelTarget) return lastReelTargetBlocked;
 
-    const container = target.closest(
-      '[data-reels-scroll-container], main, [role="dialog"], section'
-    );
-    return Boolean(container && container.querySelector('video'));
+    let blocked = false;
+    if (!isInsideCommentOrInput(target)) {
+      const container = target.closest(
+        '[data-reels-scroll-container], main, [role="dialog"], section'
+      );
+      blocked = Boolean(container && container.querySelector('video'));
+    }
+
+    lastReelTarget = target;
+    lastReelTargetBlocked = blocked;
+    return blocked;
   }
 
   function activateReelScrollLock() {
@@ -524,7 +564,7 @@
 
     scrollLockHandlers.keydown = (evt) => {
       if (!isReelPermalink()) return;
-      if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown'].includes(evt.key)) return;
+      if (!SCROLL_KEYS.has(evt.key)) return;
       if (isInsideCommentOrInput(document.activeElement)) return;
       evt.preventDefault();
       evt.stopPropagation();
@@ -538,6 +578,8 @@
   }
 
   function deactivateReelScrollLock() {
+    lastReelTarget = null;
+    lastReelTargetBlocked = false;
     if (!STATE.scrollLockActive) return;
     STATE.scrollLockActive = false;
 
@@ -572,15 +614,21 @@
     const root = document.documentElement;
     if (!root) return;
 
-    if (CONFIG.blockExploreRecommendations && isExplorePage()) {
-      root.setAttribute('data-ig-blocker-explore', '1');
-      dbg('Explore page recommendations hidden');
+    const onExplore = CONFIG.blockExploreRecommendations && isExplorePage();
+    ensureExploreCSS(onExplore);
+    if (onExplore) {
+      if (root.getAttribute('data-ig-blocker-explore') !== '1') {
+        root.setAttribute('data-ig-blocker-explore', '1');
+        dbg('Explore page recommendations hidden');
+      }
     } else {
       root.removeAttribute('data-ig-blocker-explore');
     }
 
     if (CONFIG.hideSuggestedAccounts && isSuggestedPeoplePage()) {
-      root.setAttribute('data-ig-blocker-suggested-people', '1');
+      if (root.getAttribute('data-ig-blocker-suggested-people') !== '1') {
+        root.setAttribute('data-ig-blocker-suggested-people', '1');
+      }
     } else {
       root.removeAttribute('data-ig-blocker-suggested-people');
     }
@@ -611,8 +659,7 @@
     ) {
       theme = 'light';
     } else if (body) {
-      const sampleEl = body;
-      const bg = getComputedStyle(sampleEl).backgroundColor || getComputedStyle(root).backgroundColor;
+      const bg = getComputedStyle(body).backgroundColor;
       const match = bg && bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
       if (match) {
         const alpha = match[4] !== undefined ? parseFloat(match[4]) : 1;
@@ -1039,10 +1086,12 @@
     tooltip.style.top = `${Math.round(rect.top + rect.height / 2)}px`;
     tooltip.style.transform = 'translateY(-50%)';
     tooltip.setAttribute('data-visible', '1');
+    storiesTooltipVisible = true;
   }
 
   function hideStoriesTooltip() {
-    if (!storiesTooltipEl) return;
+    if (!storiesTooltipVisible || !storiesTooltipEl) return;
+    storiesTooltipVisible = false;
     storiesTooltipEl.removeAttribute('data-visible');
     storiesTooltipEl.style.display = 'none';
   }
@@ -1302,8 +1351,29 @@
     }
   }
 
+  function getValidNav() {
+    const isMobileViewport = window.innerWidth < 768;
+    if (
+      cachedNav &&
+      cachedNav.viewportMobile === isMobileViewport &&
+      cachedNav.commonList.isConnected &&
+      cachedNav.homeItem.isConnected &&
+      cachedNav.homeLink.isConnected
+    ) {
+      return cachedNav;
+    }
+    const nav = detectInstagramNav();
+    if (nav) {
+      nav.viewportMobile = isMobileViewport;
+    }
+    cachedNav = nav;
+    return nav;
+  }
+
   function syncStoriesNavUI() {
-    syncThemeAttribute();
+    if (!document.documentElement.hasAttribute('data-ig-blocker-theme')) {
+      syncThemeAttribute();
+    }
 
     const enabled =
       CONFIG.followingOnlyHomepage &&
@@ -1316,11 +1386,12 @@
       removeAllStoriesNavItems();
       clearInactiveHomeMarkers(null);
       detectedHomeLink = null;
+      cachedNav = null;
       syncStoriesToggleUI(false);
       return;
     }
 
-    const nav = detectInstagramNav();
+    const nav = getValidNav();
     if (!nav) {
       removeAllStoriesNavItems();
       clearInactiveHomeMarkers(null);
@@ -1341,15 +1412,17 @@
       return;
     }
 
-    // Deduplicate any extra injected Stories tabs
-    const existingTabs = Array.from(
-      document.querySelectorAll('#ig-blocker-stories-nav, [data-ig-blocker-stories-nav="1"]')
-    );
-    if (existingTabs.length > 1) {
-      existingTabs.slice(1).forEach((el) => el.remove());
-    }
-    if (existingTabs.length >= 1 && existingTabs[0] !== storiesNavItem) {
-      storiesNavItem = existingTabs[0];
+    // Deduplicate any extra injected Stories tabs when not already attached to expected parent
+    if (!storiesNavItem || !storiesNavItem.isConnected || storiesNavItem.parentElement !== nav.commonList) {
+      const existingTabs = Array.from(
+        document.querySelectorAll('#ig-blocker-stories-nav, [data-ig-blocker-stories-nav="1"]')
+      );
+      if (existingTabs.length > 1) {
+        existingTabs.slice(1).forEach((el) => el.remove());
+      }
+      if (existingTabs.length >= 1 && existingTabs[0] !== storiesNavItem) {
+        storiesNavItem = existingTabs[0];
+      }
     }
 
     const active = isStoriesModeActive() && isHomepagePath() && !isFollowingFeedPage();
@@ -1486,24 +1559,26 @@
     dbg('Hidden element:', reason);
   }
 
-  /**
-   * Checks whether a span/link is inside a post's header or recommendation banner,
-   * excluding user-authored captions and comments (`ul`, `h1`, etc.) to prevent
-   * false positives when a followed account's caption mentions "Sponsored".
-   */
-  function isHeaderMetadataElement(el, article) {
-    if (!el || !article) return false;
+  function checkArticleCandidateEl(el, article) {
+    if (el.children.length > 0 && el.tagName !== 'A') return false;
     if (el.closest('ul, form, h1')) return false;
-    const header = article.querySelector('header');
-    if (header && header.contains(el)) return true;
 
-    // Fallback for builds where the "Suggested for you" or "Sponsored" banner sits
-    // in a top wrapper above the <header> or media element inside the article.
-    const media = article.querySelector('img, video');
-    if (media && typeof el.compareDocumentPosition === 'function') {
-      const pos = el.compareDocumentPosition(media);
-      // Node.DOCUMENT_POSITION_FOLLOWING (4) means `media` comes AFTER `el` in DOM order
-      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+    const text = (el.textContent || '').trim();
+    if (!text) return false;
+
+    if (CONFIG.blockSponsoredPosts && (text === 'Sponsored' || el.getAttribute('aria-label') === 'Sponsored')) {
+      hideNode(article, 'sponsored post');
+      return true;
+    }
+
+    if (CONFIG.blockSuggestedPosts) {
+      const lower = text.toLowerCase();
+      if (
+        lower === 'suggested for you' ||
+        lower === 'suggested posts' ||
+        lower === 'suggested reels'
+      ) {
+        hideNode(article, 'suggested post');
         return true;
       }
     }
@@ -1511,33 +1586,34 @@
   }
 
   function evaluateArticle(article) {
-    if (!article || article.dataset.igBlockerHidden) return;
+    if (!article || article.dataset.igBlockerHidden || article.dataset.igBlockerChecked) return;
 
-    const candidates = article.querySelectorAll('span, a, div[role="button"]');
-    for (const el of candidates) {
-      // Only inspect leaf-like metadata elements in the header/top area
-      if (el.children.length > 0 && el.tagName !== 'A') continue;
-      if (!isHeaderMetadataElement(el, article)) continue;
-
-      const text = (el.textContent || '').trim();
-      if (!text) continue;
-
-      if (CONFIG.blockSponsoredPosts && (text === 'Sponsored' || el.getAttribute('aria-label') === 'Sponsored')) {
-        hideNode(article, 'sponsored post');
-        return;
+    const header = article.querySelector('header');
+    if (header) {
+      const headerCandidates = header.querySelectorAll('span, a, div[role="button"]');
+      for (const el of headerCandidates) {
+        if (checkArticleCandidateEl(el, article)) return;
       }
+    }
 
-      if (CONFIG.blockSuggestedPosts) {
-        const lower = text.toLowerCase();
-        if (
-          lower === 'suggested for you' ||
-          lower === 'suggested posts' ||
-          lower === 'suggested reels'
-        ) {
-          hideNode(article, 'suggested post');
-          return;
-        }
+    // Fallback for builds where the "Suggested for you" or "Sponsored" banner sits
+    // in a top wrapper above the <header> or media element inside the article.
+    const media = article.querySelector('img, video');
+    if (media && typeof media.compareDocumentPosition === 'function') {
+      const candidates = article.querySelectorAll('span, a, div[role="button"]');
+      for (const el of candidates) {
+        if (header && header.contains(el)) continue;
+        const pos = el.compareDocumentPosition(media);
+        // Node.DOCUMENT_POSITION_PRECEDING (2) means `media` comes BEFORE `el` in DOM order:
+        // all subsequent elements in document order are also past `media`, so stop early.
+        if (pos & Node.DOCUMENT_POSITION_PRECEDING) break;
+        if (!(pos & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+        if (checkArticleCandidateEl(el, article)) return;
       }
+    }
+
+    if ((header && header.textContent && header.textContent.trim()) || media) {
+      article.dataset.igBlockerChecked = '1';
     }
   }
 
@@ -1548,12 +1624,13 @@
     if (root.matches && root.matches('a[href="/explore/people/"], a[href="/explore/people"]')) {
       seeAllLinks.push(root);
     }
-    if (root.querySelectorAll) {
+    if (root.firstElementChild && root.querySelectorAll) {
       root.querySelectorAll('a[href="/explore/people/"], a[href="/explore/people"]').forEach((el) => {
         seeAllLinks.push(el);
       });
     }
     for (const link of seeAllLinks) {
+      if (link.closest('[data-ig-blocker-hidden="1"]')) continue;
       let cur = link.parentElement;
       let panel = null;
       for (let depth = 0; depth < 6 && cur; depth += 1) {
@@ -1601,24 +1678,35 @@
     return signals;
   }
 
+  function getCachedStorySignals(mainEl) {
+    if (cachedMainEl === mainEl && cachedStorySignals.length > 0) {
+      cachedStorySignals = cachedStorySignals.filter((s) => s.isConnected && mainEl.contains(s));
+      if (cachedStorySignals.length > 0) return cachedStorySignals;
+    }
+    cachedMainEl = mainEl;
+    cachedStorySignals = collectStoryTraySignals(mainEl);
+    return cachedStorySignals;
+  }
+
   function hideStoriesModeFeedInRoot(root) {
     if (!isStoriesModeActive() || !isHomepagePath() || isFollowingFeedPage()) return;
 
     const mainEl = document.querySelector('main, [role="main"]');
     if (!mainEl) return;
 
-    const storySignals = collectStoryTraySignals(mainEl);
+    const storySignals = getCachedStorySignals(mainEl);
     if (storySignals.length === 0) return;
 
     const containsAnyStorySignal = (el) => storySignals.some((s) => el === s || el.contains(s));
     const anchorSignal = storySignals[0];
 
-    const hasRootArticles =
-      root &&
-      mainEl.contains(root) &&
-      (root.tagName === 'ARTICLE' || (root.querySelector && root.querySelector('article')));
-    const scope = hasRootArticles ? root : mainEl;
-    const articles = scope.tagName === 'ARTICLE' ? [scope] : Array.from(scope.querySelectorAll('article'));
+    const scope = root && mainEl.contains(root) ? root : mainEl;
+    const articles =
+      scope.tagName === 'ARTICLE'
+        ? [scope]
+        : scope.firstElementChild && scope.querySelectorAll
+          ? Array.from(scope.querySelectorAll('article'))
+          : [];
 
     for (const article of articles) {
       let feedContainer = article;
@@ -1633,7 +1721,13 @@
     }
 
     // Hide feed loading spinners strictly after the Stories tray
-    const spinners = scope.querySelectorAll('[role="progressbar"], svg[aria-label="Loading..."]');
+    const spinners = [];
+    if (scope.matches && scope.matches('[role="progressbar"], svg[aria-label="Loading..."]')) {
+      spinners.push(scope);
+    }
+    if (scope.firstElementChild && scope.querySelectorAll) {
+      scope.querySelectorAll('[role="progressbar"], svg[aria-label="Loading..."]').forEach((s) => spinners.push(s));
+    }
     for (const spinner of spinners) {
       if (containsAnyStorySignal(spinner) || spinner.closest('[role="menu"], ul')) continue;
       const isAfterTray =
@@ -1668,7 +1762,7 @@
     if (CONFIG.blockSuggestedPosts || CONFIG.blockSponsoredPosts) {
       if (root.tagName === 'ARTICLE') {
         evaluateArticle(root);
-      } else if (root.querySelectorAll) {
+      } else if (root.firstElementChild && root.querySelectorAll) {
         root.querySelectorAll('article').forEach(evaluateArticle);
       }
     }
@@ -1688,6 +1782,8 @@
   // ─────────────────────────────────────────────────────────────────────────────
 
   function onNavigate() {
+    ensureBaseCSS();
+
     const currentUrl = location.href;
     if (currentUrl === STATE.lastUrl) return;
 
@@ -1695,6 +1791,8 @@
     STATE.cameFromDM = isDMPath(prevPath);
     STATE.lastUrl = currentUrl;
     STATE.redirectInProgress = false;
+    cachedMainEl = null;
+    cachedStorySignals = [];
 
     if (!isDefaultHomepage()) {
       STATE.homepageRedirectsInSession = 0;
@@ -1715,8 +1813,11 @@
 
   function onPageShow(evt) {
     if (!evt || !evt.persisted) return;
+    ensureBaseCSS();
     STATE.lastUrl = location.href;
     STATE.redirectInProgress = false;
+    cachedMainEl = null;
+    cachedStorySignals = [];
     hideStoriesTooltip();
     syncStoriesModeFromLocation();
     syncExploreState();
@@ -1749,52 +1850,45 @@
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // MUTATIONOBSERVER – batches added subtrees via rAF without dropping nodes
+  // MUTATIONOBSERVER – processes homepage additions synchronously before paint
+  // (zero rAF flicker, no double-scan) and strictly gates nav sync.
   // ─────────────────────────────────────────────────────────────────────────────
 
-  function flushPendingMutations() {
-    rafFlushScheduled = false;
-    if (pendingAddedRoots.size === 0) return;
+  let themeObserver = null;
+  let themeObservedRoot = false;
+  let themeObservedBody = false;
 
-    const roots = Array.from(pendingAddedRoots);
-    pendingAddedRoots.clear();
-
-    if (!isHomepagePath()) return;
-
-    for (const root of roots) {
-      if (root.isConnected) {
-        filterHomeRoot(root);
-      }
-    }
-  }
-
-  function scheduleMutationFlush() {
-    if (rafFlushScheduled) return;
-    rafFlushScheduled = true;
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(flushPendingMutations);
-    } else {
-      setTimeout(flushPendingMutations, 50);
-    }
-  }
-
-  function startThemeObserver() {
-    const themeObserver = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        if (m.attributeName === 'class' || m.attributeName === 'style') {
-          syncThemeAttribute();
-          break;
+  function ensureThemeObserver() {
+    if (!themeObserver) {
+      themeObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (m.attributeName === 'class') {
+            syncThemeAttribute();
+            break;
+          }
+          if (m.attributeName === 'style') {
+            const root = document.documentElement;
+            if (root && (root.classList.contains('__fb-dark-mode') || root.classList.contains('__fb-light-mode'))) {
+              continue;
+            }
+            if (m.target && m.target.style && m.target.style.backgroundColor) {
+              syncThemeAttribute();
+              break;
+            }
+          }
         }
-      }
-    });
+      });
+    }
 
-    if (document.documentElement) {
+    if (!themeObservedRoot && document.documentElement) {
+      themeObservedRoot = true;
       themeObserver.observe(document.documentElement, {
         attributes: true,
         attributeFilter: ['class', 'style'],
       });
     }
-    if (document.body) {
+    if (!themeObservedBody && document.body) {
+      themeObservedBody = true;
       themeObserver.observe(document.body, {
         attributes: true,
         attributeFilter: ['class', 'style'],
@@ -1802,12 +1896,29 @@
     }
   }
 
+  function hasNonBlockerElement(nodes) {
+    for (const node of nodes) {
+      if (node.nodeType === Node.ELEMENT_NODE && (!node.dataset || node.dataset.igBlockerUi !== '1')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function startMutationObserver() {
-    if (STATE.observerActive) return;
+    ensureThemeObserver();
+    if (STATE.observerActive || !document.documentElement) return;
     STATE.observerActive = true;
 
     const observer = new MutationObserver((mutations) => {
-      let needNavSync = false;
+      let needNavSync = Boolean(
+        (storiesNavItem && !storiesNavItem.isConnected) ||
+        (observedNavRoot && !observedNavRoot.isConnected)
+      );
+      const navReadyAndConnected = Boolean(
+        observedNavRoot && observedNavRoot.isConnected && storiesNavItem && storiesNavItem.isConnected
+      );
+
       const storiesOnly = isStoriesModeActive() && !isFollowingFeedPage();
       const filterHomepage =
         isHomepagePath() &&
@@ -1816,27 +1927,45 @@
           CONFIG.blockSponsoredPosts ||
           CONFIG.hideSuggestedAccounts);
 
-      let queued = false;
+      const rootsToFilter = [];
       for (const m of mutations) {
         const targetEl = m.target && m.target.nodeType === Node.ELEMENT_NODE ? m.target : null;
-        const targetInsideMain = Boolean(
-          targetEl && targetEl.closest && targetEl.closest('main, [role="main"]')
-        );
 
-        if (!targetInsideMain && (!targetEl || !targetEl.closest('[data-ig-blocker-ui="1"]'))) {
-          for (const node of m.addedNodes) {
-            if (node.nodeType === Node.ELEMENT_NODE && (!node.dataset || !node.dataset.igBlockerUi)) {
+        // Fast-path nav sync gating
+        if (!needNavSync) {
+          if (observedNavRoot && observedNavRoot.isConnected) {
+            if (
+              targetEl &&
+              observedNavRoot.contains(targetEl) &&
+              !targetEl.closest('[data-ig-blocker-ui="1"]') &&
+              (hasNonBlockerElement(m.addedNodes) || hasNonBlockerElement(m.removedNodes))
+            ) {
               needNavSync = true;
-              break;
             }
-          }
-          if (!needNavSync) {
-            for (const node of m.removedNodes) {
-              if (node.nodeType === Node.ELEMENT_NODE && (!node.dataset || !node.dataset.igBlockerUi)) {
+          } else if (
+            targetEl &&
+            targetEl.tagName !== 'HEAD' &&
+            targetEl.tagName !== 'SCRIPT' &&
+            targetEl.tagName !== 'STYLE' &&
+            !targetEl.closest('main, [role="main"], [data-ig-blocker-ui="1"]')
+          ) {
+            for (const node of m.addedNodes) {
+              if (node.nodeType !== Node.ELEMENT_NODE || (node.dataset && node.dataset.igBlockerUi === '1')) {
+                continue;
+              }
+              if (
+                node.tagName === 'NAV' ||
+                (node.matches && node.matches('a[href="/"], a[href="/?variant=following"]')) ||
+                (node.firstElementChild &&
+                  node.querySelector &&
+                  node.querySelector('nav, a[href="/"], a[href="/?variant=following"]'))
+              ) {
                 needNavSync = true;
                 break;
               }
             }
+          } else if (!navReadyAndConnected && !targetEl) {
+            needNavSync = true;
           }
         }
 
@@ -1846,29 +1975,64 @@
           if (node.nodeType !== Node.ELEMENT_NODE) continue;
           if (node.dataset && node.dataset.igBlockerUi === '1') continue;
 
-          const matchesStandardTarget =
-            node.tagName === 'ARTICLE' ||
+          const hasChildren = Boolean(node.firstElementChild);
+          if (node.tagName === 'ARTICLE') {
+            if (!pendingAddedRoots.has(node)) {
+              pendingAddedRoots.add(node);
+              rootsToFilter.push(node);
+            }
+            continue;
+          }
+
+          if (hasChildren) {
+            if (
+              (node.querySelector && (node.querySelector('article') || node.querySelector('a[href^="/explore/people"]'))) ||
+              (storiesOnly &&
+                node.querySelector &&
+                node.querySelector('[role="progressbar"], [aria-label*="story" i], a[href^="/stories/"], [role="menu"], ul'))
+            ) {
+              if (!pendingAddedRoots.has(node)) {
+                pendingAddedRoots.add(node);
+                rootsToFilter.push(node);
+              }
+              continue;
+            }
+          } else if (
             (node.matches && node.matches('a[href="/explore/people/"], a[href="/explore/people"]')) ||
-            (node.querySelector && (node.querySelector('article') || node.querySelector('a[href^="/explore/people"]')));
+            (storiesOnly && node.matches && node.matches('[role="progressbar"], [aria-label*="story" i], a[href^="/stories/"], [role="menu"], ul'))
+          ) {
+            if (!pendingAddedRoots.has(node)) {
+              pendingAddedRoots.add(node);
+              rootsToFilter.push(node);
+            }
+            continue;
+          }
 
-          const matchesStoriesModeTarget =
-            storiesOnly &&
-            ((node.matches && node.matches('[role="progressbar"], [aria-label*="story" i], a[href^="/stories/"], [role="menu"], ul')) ||
-              (node.querySelector &&
-                node.querySelector('[role="progressbar"], [aria-label*="story" i], a[href^="/stories/"], [role="menu"], ul')));
-
-          if (matchesStandardTarget || matchesStoriesModeTarget) {
-            pendingAddedRoots.add(node);
-            queued = true;
+          // Catch skeleton <article> hydration when header/banner mounts in a later mutation
+          if ((CONFIG.blockSuggestedPosts || CONFIG.blockSponsoredPosts) && targetEl && targetEl.closest) {
+            const parentArticle = targetEl.closest('article');
+            if (
+              parentArticle &&
+              !parentArticle.dataset.igBlockerHidden &&
+              !parentArticle.dataset.igBlockerChecked &&
+              !pendingAddedRoots.has(parentArticle)
+            ) {
+              pendingAddedRoots.add(parentArticle);
+              rootsToFilter.push(parentArticle);
+            }
           }
         }
       }
+      pendingAddedRoots.clear();
 
-      if (needNavSync || (storiesNavItem && !storiesNavItem.isConnected)) {
-        scheduleNavSync();
+      for (const root of rootsToFilter) {
+        if (root.isConnected) {
+          filterHomeRoot(root);
+        }
       }
-      if (queued) {
-        scheduleMutationFlush();
+
+      if (needNavSync) {
+        scheduleNavSync();
       }
     });
 
@@ -1877,7 +2041,6 @@
       subtree: true,
     });
 
-    startThemeObserver();
     dbg('MutationObserver started');
   }
 
@@ -1886,7 +2049,7 @@
   // ─────────────────────────────────────────────────────────────────────────────
 
   function init() {
-    dbg('Instagram Blocker initialising – version 1.3.0');
+    dbg('Instagram Blocker initialising – version 1.3.1');
 
     syncThemeAttribute();
     syncStoriesModeFromLocation();
@@ -1901,8 +2064,11 @@
 
     handleHomepageRedirect();
     handleReelsDiscoveryBlock();
+    syncReelScrollLock();
+    startMutationObserver();
 
     if (document.readyState === 'loading') {
+      document.addEventListener('readystatechange', ensureBaseCSS, { passive: true });
       document.addEventListener('DOMContentLoaded', onDOMReady, { once: true });
     } else {
       onDOMReady();

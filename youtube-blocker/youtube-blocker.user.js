@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube – Shorts Blocker
 // @namespace    https://github.com/local/youtube-blocker
-// @version      1.1.0
+// @version      1.1.1
 // @description  Removes YouTube Shorts discovery surfaces while preserving all regular video functionality. Blocks Shorts shelves, navigation, the dedicated feed, and auto-progression into Shorts. Redirects individually shared Shorts links to the standard video player.
 // @author       local
 // @license      MIT
@@ -109,7 +109,7 @@
     CSS.supports('selector(:has(*))');
 
   let baseStyleElement = null;
-  let rafFlushScheduled = false;
+  let activeObserver = null;
   const pendingAddedRoots = new Set();
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -172,8 +172,86 @@
   // ─────────────────────────────────────────────────────────────────────────────
 
   function buildBaseCSS() {
-    return /* css */`
+    const commonCSS = /* css */`
+      /* ── Shorts tab on channel pages (desktop & mobile) ── */
+      ${CONFIG.hideShortsChannelTab ? `
+        yt-tab-shape[tab-title="Shorts"],
+        tp-yt-paper-tab:has([title="Shorts"]),
+        ytd-tab-renderer:has(yt-tab-shape[tab-title="Shorts"]),
+        yt-tab-shape:has(a[href$="/shorts"]),
+        a[role="tab"][href$="/shorts"] {
+          display: none !important;
+        }
+      ` : ''}
 
+      /* ── End-screen overlays (optional) ── */
+      ${CONFIG.hideEndScreenRecommendations ? `
+        .ytp-endscreen-content,
+        .videowall-endscreen {
+          display: none !important;
+        }
+      ` : ''}
+    `;
+
+    if (IS_MOBILE) {
+      return /* css */`
+        /* ═════════════════════════════════════════════════════════════════════
+           MOBILE (m.youtube.com) – Shorts blocking
+           ═════════════════════════════════════════════════════════════════════ */
+
+        ${CONFIG.blockShortsInFeeds ? `
+          ytm-reel-shelf-renderer,
+          ytm-rich-section-renderer:has(ytm-reel-shelf-renderer),
+          ytm-rich-section-renderer:has(grid-shelf-view-model a[href^="/shorts/"]),
+          ytm-item-section-renderer:has(> ytm-reel-shelf-renderer),
+          ytm-video-with-context-renderer:has([data-style="SHORTS"]),
+          ytm-rich-item-renderer:has(a[href^="/shorts/"]),
+          ytm-video-with-context-renderer:has(a[href^="/shorts/"]),
+          ytm-compact-video-renderer:has(a[href^="/shorts/"]),
+          grid-shelf-view-model:has(ytm-shorts-lockup-view-model),
+          grid-shelf-view-model:has(ytm-shorts-lockup-view-model-v2),
+          grid-shelf-view-model:has(a[href^="/shorts/"]),
+          ytm-shorts-lockup-view-model,
+          ytm-shorts-lockup-view-model-v2 {
+            display: none !important;
+          }
+        ` : ''}
+
+        /* ── Mobile bottom navigation bar Shorts tab ── */
+        ${CONFIG.hideShortsNavButton ? `
+          ytm-pivot-bar-item-renderer:has(.pivot-shorts),
+          ytm-pivot-bar-item-renderer:has([aria-label="Shorts"]),
+          ytm-pivot-bar-item-renderer:has(a[href="/shorts"]),
+          ytm-pivot-bar-item-renderer:has(a[href^="/shorts/"]),
+          c3-material-button:has([aria-label="Shorts"]) {
+            display: none !important;
+          }
+        ` : ''}
+
+        /* ── Mobile app install / open-in-app banners ── */
+        ${CONFIG.hideAppBanners ? `
+          ytm-app-install-sheet-renderer,
+          .mobile-topbar-header-app-installment,
+          c3-banner,
+          .ytp-ad-overlay-slot,
+          .ytm-get-app-banner {
+            display: none !important;
+          }
+        ` : ''}
+
+        /* ── Mobile sidebar / related items (optional) ── */
+        ${CONFIG.hideSidebarRecommendations ? `
+          ytm-slim-video-metadata-section-renderer ytm-compact-video-renderer,
+          ytm-item-section-renderer[section-identifier="related-items"] {
+            display: none !important;
+          }
+        ` : ''}
+
+        ${commonCSS}
+      `;
+    }
+
+    return /* css */`
       /* ═══════════════════════════════════════════════════════════════════════
          DESKTOP (www.youtube.com) – Shorts blocking
          ═══════════════════════════════════════════════════════════════════════ */
@@ -182,7 +260,7 @@
       ${CONFIG.blockShortsInFeeds ? `
         ytd-rich-section-renderer:has(ytd-rich-shelf-renderer[is-shorts]),
         ytd-rich-section-renderer:has(ytd-reel-shelf-renderer),
-        ytd-rich-section-renderer:has(grid-shelf-view-model:has(a[href^="/shorts/"])),
+        ytd-rich-section-renderer:has(grid-shelf-view-model a[href^="/shorts/"]),
         ytd-rich-shelf-renderer[is-shorts],
         ytd-reel-shelf-renderer,
         ytd-shelf-renderer:has(ytd-reel-shelf-renderer),
@@ -224,29 +302,10 @@
         }
       ` : ''}
 
-      /* ── Shorts tab on channel pages (desktop & mobile) ── */
-      ${CONFIG.hideShortsChannelTab ? `
-        yt-tab-shape[tab-title="Shorts"],
-        tp-yt-paper-tab:has([title="Shorts"]),
-        ytd-tab-renderer:has(yt-tab-shape[tab-title="Shorts"]),
-        yt-tab-shape:has(a[href$="/shorts"]),
-        a[role="tab"][href$="/shorts"] {
-          display: none !important;
-        }
-      ` : ''}
-
       /* ── Sidebar watch-page recommendations (optional) ── */
       ${CONFIG.hideSidebarRecommendations ? `
         #secondary #related,
         ytd-watch-next-secondary-results-renderer {
-          display: none !important;
-        }
-      ` : ''}
-
-      /* ── End-screen overlays (optional) ── */
-      ${CONFIG.hideEndScreenRecommendations ? `
-        .ytp-endscreen-content,
-        .videowall-endscreen {
           display: none !important;
         }
       ` : ''}
@@ -271,59 +330,7 @@
         }
       ` : ''}
 
-      /* ═══════════════════════════════════════════════════════════════════════
-         MOBILE (m.youtube.com) – Shorts blocking
-         ═══════════════════════════════════════════════════════════════════════ */
-
-      ${CONFIG.blockShortsInFeeds ? `
-        ytm-reel-shelf-renderer,
-        ytm-rich-section-renderer:has(ytm-reel-shelf-renderer),
-        ytm-rich-section-renderer:has(grid-shelf-view-model:has(a[href^="/shorts/"])),
-        ytm-item-section-renderer:has(> ytm-reel-shelf-renderer),
-        ytm-video-with-context-renderer:has([data-style="SHORTS"]),
-        ytm-rich-item-renderer:has(a[href^="/shorts/"]),
-        ytm-video-with-context-renderer:has(a[href^="/shorts/"]),
-        ytm-compact-video-renderer:has(a[href^="/shorts/"]) {
-          display: none !important;
-        }
-      ` : ''}
-
-      /* ── Mobile bottom navigation bar Shorts tab ── */
-      ${CONFIG.hideShortsNavButton ? `
-        ytm-pivot-bar-item-renderer:has(.pivot-shorts),
-        ytm-pivot-bar-item-renderer:has([aria-label="Shorts"]),
-        ytm-pivot-bar-item-renderer:has(a[href="/shorts"]),
-        ytm-pivot-bar-item-renderer:has(a[href^="/shorts/"]),
-        c3-material-button:has([aria-label="Shorts"]) {
-          display: none !important;
-        }
-      ` : ''}
-
-      /* ── Mobile app install / open-in-app banners ── */
-      ${CONFIG.hideAppBanners ? `
-        ytm-app-install-sheet-renderer,
-        .mobile-topbar-header-app-installment,
-        c3-banner,
-        .ytp-ad-overlay-slot,
-        .ytm-get-app-banner {
-          display: none !important;
-        }
-      ` : ''}
-
-      /* ── Mobile sidebar / end-screen (optional) ── */
-      ${CONFIG.hideSidebarRecommendations ? `
-        ytm-slim-video-metadata-section-renderer ytm-compact-video-renderer,
-        ytm-item-section-renderer[section-identifier="related-items"] {
-          display: none !important;
-        }
-      ` : ''}
-
-      ${CONFIG.hideEndScreenRecommendations ? `
-        .ytp-endscreen-content {
-          display: none !important;
-        }
-      ` : ''}
-
+      ${commonCSS}
     `;
   }
 
@@ -410,20 +417,27 @@
   // AUTOPLAY DISABLER (optional)
   // ─────────────────────────────────────────────────────────────────────────────
 
+  const AUTOPLAY_ON_SELECTOR =
+    '.ytp-autonav-toggle-button[aria-checked="true"], ' +
+    'button[data-tooltip-target-id="ytp-autonav-toggle-button"][aria-checked="true"]';
+
   function tryDisableAutoplay(root = document) {
     if (!CONFIG.disableAutoplay) return;
     if (STATE.autoplayDisabled) return;
     if (!isWatchPage()) return;
-    if (!root || !root.querySelector) return;
+    if (!root) return;
 
-    const btn = root.querySelector(
-      '.ytp-autonav-toggle-button[aria-checked="true"], ' +
-      'button[data-tooltip-target-id="ytp-autonav-toggle-button"][aria-checked="true"]'
-    );
+    let btn = null;
+    if (root.nodeType === Node.ELEMENT_NODE && root.matches && root.matches(AUTOPLAY_ON_SELECTOR)) {
+      btn = root;
+    } else if (root.querySelector) {
+      btn = root.querySelector(AUTOPLAY_ON_SELECTOR);
+    }
 
     if (btn) {
       btn.click();
       STATE.autoplayDisabled = true;
+      syncObserverState();
       dbg('Autoplay disabled');
     }
   }
@@ -493,9 +507,22 @@
   // SPA NAVIGATION HANDLER
   // ─────────────────────────────────────────────────────────────────────────────
 
-  function onNavigate() {
+  function onNavigate(evt) {
+    ensureBaseCSS();
+
     const currentUrl = location.href;
-    if (currentUrl === STATE.lastUrl) return;
+    if (currentUrl === STATE.lastUrl) {
+      if (
+        evt &&
+        evt.type === 'yt-navigate-finish' &&
+        CONFIG.disableAutoplay &&
+        isWatchPage() &&
+        !STATE.autoplayDisabled
+      ) {
+        tryDisableAutoplay();
+      }
+      return;
+    }
 
     const prevPath = safePathname(STATE.lastUrl);
     STATE.cameFromShortsFeed = isShortsFeed(prevPath);
@@ -514,6 +541,7 @@
     handleHomepageRedirect();
     evaluateFallbackRoot(document.body || document.documentElement);
     tryDisableAutoplay();
+    syncObserverState();
   }
 
   function patchHistoryAPI() {
@@ -532,65 +560,78 @@
 
     window.addEventListener('popstate', onNavigate);
     window.addEventListener('yt-blocker-navigate', onNavigate);
+    window.addEventListener('yt-navigate-start', onNavigate);
     window.addEventListener('yt-navigate-finish', onNavigate);
     dbg('Navigation listeners registered');
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
   // MUTATIONOBSERVER – active ONLY when needed (legacy :has() fallback or
-  // optional disableAutoplay) and batches added roots via rAF.
+  // watch-page disableAutoplay before toggle is disabled). Processes newly added
+  // nodes synchronously in the microtask before paint to avoid flicker.
   // ─────────────────────────────────────────────────────────────────────────────
 
+  function needsFallbackObserver() {
+    return !SUPPORTS_HAS && CONFIG.blockShortsInFeeds;
+  }
+
+  function needsAutoplayObserver() {
+    return CONFIG.disableAutoplay && isWatchPage() && !STATE.autoplayDisabled;
+  }
+
   function needsMutationObserver() {
-    return (!SUPPORTS_HAS && CONFIG.blockShortsInFeeds) || CONFIG.disableAutoplay;
+    return needsFallbackObserver() || needsAutoplayObserver();
   }
 
-  function flushPendingMutations() {
-    rafFlushScheduled = false;
-    if (pendingAddedRoots.size === 0) return;
-
-    const roots = Array.from(pendingAddedRoots);
+  function stopMutationObserver() {
+    if (!STATE.observerActive) return;
+    if (activeObserver) {
+      activeObserver.disconnect();
+    }
+    STATE.observerActive = false;
     pendingAddedRoots.clear();
-
-    for (const root of roots) {
-      if (!root.isConnected) continue;
-      evaluateFallbackRoot(root);
-      tryDisableAutoplay(root);
-    }
-  }
-
-  function scheduleMutationFlush() {
-    if (rafFlushScheduled) return;
-    rafFlushScheduled = true;
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(flushPendingMutations);
-    } else {
-      setTimeout(flushPendingMutations, 50);
-    }
+    dbg('MutationObserver disconnected');
   }
 
   function startMutationObserver() {
     if (STATE.observerActive || !needsMutationObserver()) return;
+    if (!document.documentElement) return;
     STATE.observerActive = true;
 
-    const observer = new MutationObserver((mutations) => {
-      if (!needsMutationObserver()) return;
-      let queued = false;
-
-      for (const mutation of mutations) {
-        for (const node of mutation.addedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-          pendingAddedRoots.add(node);
-          queued = true;
+    if (!activeObserver) {
+      activeObserver = new MutationObserver((mutations) => {
+        const runFallback = needsFallbackObserver();
+        const runAutoplay = needsAutoplayObserver();
+        if (!runFallback && !runAutoplay) {
+          stopMutationObserver();
+          return;
         }
-      }
 
-      if (queued) {
-        scheduleMutationFlush();
-      }
-    });
+        const roots = [];
+        for (const mutation of mutations) {
+          for (const node of mutation.addedNodes) {
+            if (node.nodeType !== Node.ELEMENT_NODE) continue;
+            if (!pendingAddedRoots.has(node)) {
+              pendingAddedRoots.add(node);
+              roots.push(node);
+            }
+          }
+        }
+        pendingAddedRoots.clear();
 
-    observer.observe(document.documentElement, {
+        for (const root of roots) {
+          if (!root.isConnected) continue;
+          if (runFallback) evaluateFallbackRoot(root);
+          if (runAutoplay && !STATE.autoplayDisabled) tryDisableAutoplay(root);
+        }
+
+        if (!needsMutationObserver()) {
+          stopMutationObserver();
+        }
+      });
+    }
+
+    activeObserver.observe(document.documentElement, {
       childList: true,
       subtree: true,
     });
@@ -598,12 +639,20 @@
     dbg('MutationObserver started');
   }
 
+  function syncObserverState() {
+    if (needsMutationObserver()) {
+      startMutationObserver();
+    } else {
+      stopMutationObserver();
+    }
+  }
+
   // ─────────────────────────────────────────────────────────────────────────────
   // MAIN ENTRY POINT
   // ─────────────────────────────────────────────────────────────────────────────
 
   function init() {
-    dbg('YouTube Blocker initialising – version 1.1.0 (mobile:', IS_MOBILE, ')');
+    dbg('YouTube Blocker initialising – version 1.1.1 (mobile:', IS_MOBILE, ')');
 
     ensureBaseCSS();
     patchHistoryAPI();
@@ -611,8 +660,10 @@
     handleShortsFeed();
     handleShortsRedirect();
     handleHomepageRedirect();
+    syncObserverState();
 
     if (document.readyState === 'loading') {
+      document.addEventListener('readystatechange', ensureBaseCSS, { passive: true });
       document.addEventListener('DOMContentLoaded', onDOMReady, { once: true });
     } else {
       onDOMReady();
@@ -623,7 +674,7 @@
     ensureBaseCSS();
     evaluateFallbackRoot(document.body || document.documentElement);
     tryDisableAutoplay();
-    startMutationObserver();
+    syncObserverState();
     dbg('DOM ready – all handlers active');
   }
 

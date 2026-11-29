@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TikTok – Following-Only Feed Blocker
 // @namespace    https://github.com/local/tiktok-blocker
-// @version      1.1.0
+// @version      1.1.1
 // @description  Removes the For You Page and algorithmically recommended content from TikTok while preserving the Following feed, DMs, search, profiles, and social interactions. Desktop Firefox only.
 // @author       local
 // @license      MIT
@@ -83,9 +83,16 @@
     fypRedirectsInSession: 0,
   };
 
+  const SUPPORTS_HAS =
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('selector(:has(*))');
+
+  const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown']);
+
   let baseStyleElement = null;
+  let activeObserver = null;
   let scrollLockHandlers = { wheel: null, keydown: null };
-  let rafFlushScheduled = false;
   const pendingAddedRoots = new Set();
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -176,16 +183,23 @@
   // BLOCKED PAGE OVERLAY & MEDIA SILENCING
   // ─────────────────────────────────────────────────────────────────────────────
 
+  function muteAndPauseElement(media) {
+    try {
+      media.muted = true;
+      media.pause();
+    } catch {
+      // Ignore media elements not yet ready
+    }
+  }
+
   function pauseAndMuteMediaInRoot(root = document) {
-    if (!root || !root.querySelectorAll) return;
-    root.querySelectorAll('video, audio').forEach((media) => {
-      try {
-        media.muted = true;
-        media.pause();
-      } catch {
-        // Ignore media elements not yet ready
-      }
-    });
+    if (!root) return;
+    if (root.nodeType === Node.ELEMENT_NODE && (root.tagName === 'VIDEO' || root.tagName === 'AUDIO')) {
+      muteAndPauseElement(root);
+    }
+    if (root.querySelectorAll) {
+      root.querySelectorAll('video, audio').forEach(muteAndPauseElement);
+    }
   }
 
   function showBlockedOverlay(message) {
@@ -394,6 +408,10 @@
   // Normal scrolling inside /following and inside comment lists is preserved.
   // ─────────────────────────────────────────────────────────────────────────────
 
+  const PLAYER_CONTAINER_SELECTOR =
+    '[data-e2e="browse-video"], [data-e2e="video-player"], [class*="DivVideoFeed"], ' +
+    '[class*="DivSwiper"], [class*="DivVideoWrapper"], video';
+
   function isCommentOrInputTarget(target) {
     if (!target || typeof target.closest !== 'function') return false;
     return Boolean(
@@ -407,19 +425,14 @@
   function isPlayerContainer(target) {
     if (!target || typeof target.closest !== 'function') return false;
     if (isCommentOrInputTarget(target)) return false;
-    return Boolean(
-      target.closest('[data-e2e="browse-video"]') ||
-      target.closest('[data-e2e="video-player"]') ||
-      target.closest('[class*="DivVideoFeed"]') ||
-      target.closest('[class*="DivSwiper"]') ||
-      target.closest('[class*="DivVideoWrapper"]') ||
-      target.closest('video')
-    );
+    return Boolean(target.closest(PLAYER_CONTAINER_SELECTOR));
   }
 
   function activateScrollLock() {
     if (!CONFIG.blockRecommendedAutoAdvance) return;
-    document.documentElement.setAttribute('data-tt-blocker-scroll-lock', '1');
+    if (document.documentElement) {
+      document.documentElement.setAttribute('data-tt-blocker-scroll-lock', '1');
+    }
     if (STATE.scrollLockActive) return;
     STATE.scrollLockActive = true;
 
@@ -434,7 +447,7 @@
 
     scrollLockHandlers.keydown = (evt) => {
       if (!isVideoPermalink()) return;
-      if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown'].includes(evt.key)) return;
+      if (!SCROLL_KEYS.has(evt.key)) return;
       if (isCommentOrInputTarget(document.activeElement)) return;
       evt.preventDefault();
       evt.stopPropagation();
@@ -477,13 +490,12 @@
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // FEED CONTENT FILTERING (MutationObserver-driven)
+  // FEED CONTENT FILTERING (CSS :has() on modern browsers; legacy JS fallback)
   // ─────────────────────────────────────────────────────────────────────────────
 
   function evaluateVideoCard(node) {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
     if (node.dataset.ttBlockerChecked) return;
-    node.dataset.ttBlockerChecked = '1';
 
     // Preserve profiles, DMs, and individual permalinks
     if (isVideoPermalink() || isProfilePage() || isDMPage()) return;
@@ -491,30 +503,33 @@
     if (CONFIG.blockSponsoredContent) {
       const sponsored = node.querySelector && node.querySelector('[data-e2e="video-sponsored-label"]');
       if (sponsored) {
+        node.dataset.ttBlockerChecked = '1';
         node.style.setProperty('display', 'none', 'important');
         dbg('Hidden a sponsored video card');
+        return;
+      }
+      if (node.firstElementChild) {
+        node.dataset.ttBlockerChecked = '1';
       }
     }
   }
 
-  function processAddedRoot(root) {
+  function processAddedRoot(root, blocked, runFallback) {
     if (!root || root.nodeType !== Node.ELEMENT_NODE || !root.isConnected) return;
 
-    if (isCurrentPageBlocked()) {
+    if (blocked) {
       pauseAndMuteMediaInRoot(root);
       return;
     }
 
-    if (!CONFIG.blockSponsoredContent) return;
+    if (!runFallback) return;
 
     if (
       root.dataset &&
       (root.dataset.e2e === 'recommend-list-item-container' || root.dataset.e2e === 'video-card')
     ) {
       evaluateVideoCard(root);
-    }
-
-    if (root.querySelectorAll) {
+    } else if (root.querySelectorAll) {
       root
         .querySelectorAll('[data-e2e="recommend-list-item-container"], [data-e2e="video-card"]')
         .forEach(evaluateVideoCard);
@@ -526,6 +541,8 @@
   // ─────────────────────────────────────────────────────────────────────────────
 
   function onNavigate() {
+    ensureBaseCSS();
+
     const currentUrl = location.href;
     if (currentUrl === STATE.lastUrl) return;
 
@@ -544,6 +561,7 @@
     handleFYPRedirect();
     handleRestrictedPage();
     handleVideoPermalink();
+    syncObserverState();
   }
 
   function patchHistoryAPI() {
@@ -566,63 +584,86 @@
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // MUTATIONOBSERVER – batches added subtrees via rAF without dropping nodes
+  // MUTATIONOBSERVER – active ONLY when on a blocked page (to silence media)
+  // or when CSS :has() is unsupported. Runs synchronously in microtask before
+  // paint with zero rAF delay or double-scanning.
   // ─────────────────────────────────────────────────────────────────────────────
 
-  function flushPendingMutations() {
-    rafFlushScheduled = false;
-    if (pendingAddedRoots.size === 0) return;
-
-    const roots = Array.from(pendingAddedRoots);
-    pendingAddedRoots.clear();
-
-    for (const root of roots) {
-      processAddedRoot(root);
-    }
+  function needsMutationObserver() {
+    return isCurrentPageBlocked() || (!SUPPORTS_HAS && CONFIG.blockSponsoredContent);
   }
 
-  function scheduleMutationFlush() {
-    if (rafFlushScheduled) return;
-    rafFlushScheduled = true;
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(flushPendingMutations);
-    } else {
-      setTimeout(flushPendingMutations, 50);
+  function stopMutationObserver() {
+    if (!STATE.observerActive) return;
+    if (activeObserver) {
+      activeObserver.disconnect();
     }
+    STATE.observerActive = false;
+    pendingAddedRoots.clear();
+    dbg('MutationObserver disconnected');
   }
 
   function startMutationObserver() {
-    if (STATE.observerActive) return;
+    if (STATE.observerActive || !needsMutationObserver()) return;
+    if (!document.documentElement) return;
     STATE.observerActive = true;
 
-    const observer = new MutationObserver((mutations) => {
-      const blocked = isCurrentPageBlocked();
-      if (!blocked && !CONFIG.blockSponsoredContent) return;
+    if (!activeObserver) {
+      activeObserver = new MutationObserver((mutations) => {
+        const blocked = isCurrentPageBlocked();
+        const runFallback = !blocked && !SUPPORTS_HAS && CONFIG.blockSponsoredContent;
+        if (!blocked && !runFallback) {
+          stopMutationObserver();
+          return;
+        }
 
-      let queued = false;
-      for (const m of mutations) {
-        for (const node of m.addedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-          if (
-            blocked ||
-            (node.dataset &&
-              (node.dataset.e2e === 'recommend-list-item-container' ||
-               node.dataset.e2e === 'video-card')) ||
-            (node.querySelector &&
-              node.querySelector('[data-e2e="video-sponsored-label"]'))
-          ) {
-            pendingAddedRoots.add(node);
-            queued = true;
+        const roots = [];
+        for (const m of mutations) {
+          for (const node of m.addedNodes) {
+            if (node.nodeType !== Node.ELEMENT_NODE) continue;
+            if (blocked) {
+              if (!pendingAddedRoots.has(node)) {
+                pendingAddedRoots.add(node);
+                roots.push(node);
+              }
+              continue;
+            }
+
+            if (
+              (node.dataset &&
+                (node.dataset.e2e === 'recommend-list-item-container' ||
+                 node.dataset.e2e === 'video-card')) ||
+              (node.firstElementChild &&
+                node.querySelector &&
+                node.querySelector('[data-e2e="video-sponsored-label"]'))
+            ) {
+              if (!pendingAddedRoots.has(node)) {
+                pendingAddedRoots.add(node);
+                roots.push(node);
+              }
+            } else if (
+              node.dataset &&
+              node.dataset.e2e === 'video-sponsored-label' &&
+              m.target &&
+              m.target.closest
+            ) {
+              const card = m.target.closest('[data-e2e="recommend-list-item-container"], [data-e2e="video-card"]');
+              if (card && !pendingAddedRoots.has(card)) {
+                pendingAddedRoots.add(card);
+                roots.push(card);
+              }
+            }
           }
         }
-      }
+        pendingAddedRoots.clear();
 
-      if (queued) {
-        scheduleMutationFlush();
-      }
-    });
+        for (const root of roots) {
+          processAddedRoot(root, blocked, runFallback);
+        }
+      });
+    }
 
-    observer.observe(document.documentElement, {
+    activeObserver.observe(document.documentElement, {
       childList: true,
       subtree: true,
     });
@@ -630,12 +671,20 @@
     dbg('MutationObserver started');
   }
 
+  function syncObserverState() {
+    if (needsMutationObserver()) {
+      startMutationObserver();
+    } else {
+      stopMutationObserver();
+    }
+  }
+
   // ─────────────────────────────────────────────────────────────────────────────
   // MAIN ENTRY POINT
   // ─────────────────────────────────────────────────────────────────────────────
 
   function init() {
-    dbg('TikTok Blocker initialising – version 1.1.0');
+    dbg('TikTok Blocker initialising – version 1.1.1');
 
     ensureBaseCSS();
     patchHistoryAPI();
@@ -643,11 +692,15 @@
     STATE.cameFromFollowingFeed = false;
     handleFYPRedirect();
 
-    if (isCurrentPageBlocked()) {
+    if (isCurrentPageBlocked() && document.documentElement) {
       document.documentElement.setAttribute('data-tt-blocker-blocked', '1');
     }
 
+    handleVideoPermalink();
+    syncObserverState();
+
     if (document.readyState === 'loading') {
+      document.addEventListener('readystatechange', ensureBaseCSS, { passive: true });
       document.addEventListener('DOMContentLoaded', onDOMReady, { once: true });
     } else {
       onDOMReady();
@@ -658,7 +711,7 @@
     ensureBaseCSS();
     handleRestrictedPage();
     handleVideoPermalink();
-    startMutationObserver();
+    syncObserverState();
     dbg('DOM ready – all handlers active');
   }
 

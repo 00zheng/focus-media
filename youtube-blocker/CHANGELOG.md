@@ -5,6 +5,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [1.1.1] – 2026-11-29
+
+### Fixed
+- Replaced invalid nested `:has(grid-shelf-view-model:has(a[href^="/shorts/"]))` CSS selectors on desktop and mobile with spec-compliant `:has(grid-shelf-view-model a[href^="/shorts/"])` so Shorts shelf rules are never rejected by strict CSS parsers.
+- Allowed `yt-navigate-finish` to retry `tryDisableAutoplay()` when `disableAutoplay` is enabled on `/watch` even after `history.pushState` already updated `STATE.lastUrl`, and fixed `tryDisableAutoplay()` to match directly added button elements.
+
+### Changed
+- Scoped `buildBaseCSS()` by platform (`IS_MOBILE`) so `www.youtube.com` and `m.youtube.com` only inject their own CSS rules plus shared rules.
+- Scoped the `disableAutoplay` `MutationObserver` strictly to `/watch` pages before autoplay is disabled, disconnecting it immediately on non-watch pages and once the toggle is turned off.
+- Processed legacy `:has()` fallback and `disableAutoplay` mutations synchronously inside `MutationObserver` without `requestAnimationFrame` delay, added `yt-navigate-start` listener for earlier SPA navigation detection, and added `readystatechange` CSS verification.
+
 ## [1.1.0] – 2026-11-29
 
 ### Fixed
